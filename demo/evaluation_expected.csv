@@ -1,0 +1,4 @@
+description,smiles,max_similarity_to_gt,most_similar_gt_smiles
+Example zero,C,0.0,O
+Example match,CO,1.0,CO
+Example missing,N,,

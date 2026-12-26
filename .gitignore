@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+/results/
+/models/*
+!/models/models.txt
+*.safetensors
+*.bin
+*.pth
+*.pt

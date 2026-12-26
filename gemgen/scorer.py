@@ -1,361 +1,266 @@
-import os
-from typing import Optional, Tuple, List
+"""Strict GEMGen scoring at the final molecule token, without answer tokens."""
 import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import torch
 import pandas as pd
+import transformers
+from safetensors.torch import load_file
 from torch import nn
-from transformers.models.llama.configuration_llama import LlamaConfig
-from transformers.models.llama.modeling_llama import (
-    LlamaPreTrainedModel,
-    LlamaModel
-)
-import logging
-from tqdm import tqdm
+from transformers import LlamaConfig, LlamaModel
+from transformers.modeling_utils import no_init_weights
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+if __package__:
+    from .checkpoint import sha256, verify_checkpoint
+    from .dataset import ScorerDataset, get_tokenizer, loader, read_table
+else:
+    from checkpoint import sha256, verify_checkpoint
+    from dataset import ScorerDataset, get_tokenizer, loader, read_table
 
-from dataset import get_dataloader
-
-try:
-    import torch
-except ImportError:
-    print("Error: PyTorch is required to check CUDA availability.")
-    exit(1)
-
-if not torch.cuda.is_available():
-    print("CUDA is not available. This program requires a CUDA-enabled GPU to run. Exiting.")
-    exit(1)
 
 class NumMLP(nn.Module):
-    def __init__(
-        self,
-        in_features,
-        hidden_features=None,
-        out_features=None,
-        act_layer=nn.GELU,
-        drop=0.0,
-    ):
-        super(NumMLP, self).__init__()
-        out_features = out_features or in_features
-        hidden_features = hidden_features or in_features
-        self.fc1 = nn.Linear(in_features, hidden_features)
-        self.act = act_layer()
-        self.fc2 = nn.Linear(hidden_features, out_features)
-        self.drop = nn.Dropout(drop)
+    def __init__(self, dim):
+        super().__init__()
+        self.fc1 = nn.Linear(dim, 4 * dim)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(4 * dim, 1)
 
     def forward(self, x):
-        x = self.fc1(x)
-        x = self.act(x)
-        x = self.drop(x)
-        x = self.fc2(x)
-        x = self.drop(x)
-        return x
+        return self.fc2(self.act(self.fc1(x)))
 
 
-class GEMGenScorer(LlamaPreTrainedModel):
-    """
-    A causal LM that uses HuggingFace LlamaModel directly, and adds an extra head (num_head).
-    Returns:
-        lm_logits: (B, T, vocab)
-        num_logits: (B, T, 1)
+class GEMGenScorer(nn.Module):
+    """Compatible with the project loader and score_samples API.
+
+    Load a complete state dictionary strictly, then call eval(). Prefer from_files
+    for integrity checks. The LM projection is retained for file compatibility.
     """
     def __init__(self, args):
+        super().__init__()
         self.args = args
-        config = LlamaConfig.from_pretrained(args.dict_path)
-        super().__init__(config)
-        self.model = LlamaModel(config)
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.num_head = NumMLP(config.hidden_size, 4 * config.hidden_size, 1)
+        self.config = LlamaConfig.from_pretrained(str(args.dict_path), local_files_only=True)
+        self.config._attn_implementation = "sdpa"
+        self.model = LlamaModel(self.config)
+        self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
+        self.num_head = NumMLP(self.config.hidden_size)
+        self._loaded = False
+        self._tokenizer = None
 
-    def forward(
-        self,
-        input_ids: torch.LongTensor = None,                  
-        llm_mask: Optional[torch.Tensor] = None,             
-        position_ids: Optional[torch.LongTensor] = None,   
-        **kwargs,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    def load_state_dict(self, state_dict, strict=True, **kwargs):
+        self._loaded = False
+        if not strict:
+            raise ValueError("Partial loading is disabled for this scorer.")
+        if any(not torch.is_tensor(t) or not t.is_floating_point() for t in state_dict.values()):
+            raise ValueError("Expected a complete floating point state dictionary.")
+        result = super().load_state_dict(state_dict, strict=True, **kwargs)
+        for name, t in self.state_dict().items():
+            for block in t.reshape(-1).split(4_000_000):
+                if not torch.isfinite(block).all():
+                    raise ValueError(f"Non-finite weights in {name}")
+        self._loaded = True
+        return result
 
-        if input_ids is None:
-            raise ValueError("input_ids must be provided.")
-
-        bsz, seq_len = input_ids.shape
-        device = input_ids.device
-
-        if llm_mask is None:
-            attention_mask = torch.ones((bsz, seq_len), device=device, dtype=torch.long)
+    @classmethod
+    def from_files(cls, args, dtype):
+        model_path = Path(args.model_path)
+        variant, hashes = verify_checkpoint(args)
+        tokenizer = get_tokenizer(args.tokenizer_path)
+        if model_path.suffix == ".safetensors":
+            weights = load_file(str(model_path), device="cpu")
+        elif model_path.suffix in {".pt", ".bin", ".pth"}:
+            weights = torch.load(model_path, map_location="cpu", weights_only=True)
+            weights = weights.get("model_state_dict", weights)
         else:
-            attention_mask = llm_mask.to(device)
-            if attention_mask.dtype == torch.bool:
-                attention_mask = attention_mask.long()
-            else:
-                attention_mask = (attention_mask != 0).long()
+            raise ValueError("Use a .safetensors or weights-only PyTorch checkpoint.")
+        with no_init_weights():
+            model = cls(args)
+        model.load_state_dict(weights, strict=True)
+        del weights
+        model.to(device=args.device, dtype=dtype).eval()
+        model.variant = variant
+        model.file_hashes = hashes
+        model._tokenizer = tokenizer
+        return model
 
-        if position_ids is None:
-            position_ids = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+    @property
+    def tokenizer(self):
+        if self._tokenizer is None:
+            self._tokenizer = get_tokenizer(self.args.tokenizer_path)
+        return self._tokenizer
 
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            use_cache=kwargs.get("use_cache", False),
-            output_hidden_states=kwargs.get("output_hidden_states", False),
-            return_dict=True,
-        )
+    def _encode(self, ids, mask, position_ids=None):
+        if not self._loaded or self.training:
+            raise RuntimeError("Load all weights and call eval() before scoring.")
+        if ids.ndim != 2 or ids.shape[1] < 4:
+            raise ValueError("Expected a right-padded batch of molecule prompts.")
+        real = ids.ne(128256)
+        if mask is not None and not torch.equal(real, mask):
+            raise ValueError("Mask does not match the padded input.")
+        last = real.long().sum(1) - 1
+        rows = torch.arange(len(ids), device=ids.device)
+        expected = torch.arange(ids.shape[1], device=ids.device)[None, :] <= last[:, None]
+        if (not torch.equal(real, expected) or not torch.all(ids[rows, last] == 128259)
+                or not torch.all((ids == 128259).sum(1) == 1)
+                or not torch.all((ids == 128258).sum(1) == 1)):
+            raise ValueError("The only valid readout is the terminal </mol> before padding.")
+        # Right padding is strictly to the right of every readout. SDPA supplies
+        # the causal mask internally, as in the archived SFM decoder.
+        states = self.model(input_ids=ids, attention_mask=None, position_ids=position_ids,
+                            use_cache=False, return_dict=True).last_hidden_state
+        return states, rows, last
 
-        hidden_states = outputs.last_hidden_state  
+    def forward(self, input_ids, llm_mask=None, position_ids=None, **kwargs):
+        hidden, _, _ = self._encode(input_ids, llm_mask, position_ids)
+        return self.lm_head(hidden), self.num_head(hidden)
 
-        lm_logits = self.lm_head(hidden_states)   
-        num_logits = self.num_head(hidden_states) 
+    def score_logits(self, input_ids, llm_mask, idx_list=None, position_ids=None):
+        hidden, row, end = self._encode(input_ids, llm_mask, position_ids)
+        if idx_list is not None and not torch.equal(idx_list, input_ids == 128259):
+            raise ValueError("Numeric marker must address </mol> exactly once.")
+        # Avoid materializing the vocabulary projection and the MLP at every token.
+        logits = self.num_head(hidden[row, end]).squeeze(-1).float()
+        if logits.shape != (len(input_ids),) or not torch.isfinite(logits).all():
+            raise RuntimeError("Scorer returned invalid logits.")
+        return logits
 
-        return lm_logits, num_logits
-    
-    def get_score_result(self, input_ids, llm_mask, idx_list, position_ids=None, **kwargs):
-        """
-        Get score results
-        
-        Args:
-            input_ids: Input token IDs [batch_size, seq_len]
-            llm_mask: Attention mask [batch_size, seq_len]
-            idx_list: Numeric token indices [batch_size, seq_len]
-            position_ids: Position IDs [batch_size, seq_len]
-            
-        Returns:
-            Score list for each sample
-        """
-        _, num_logits = self.forward(
-            input_ids=input_ids,
-            llm_mask=llm_mask,
-            position_ids=position_ids,
-            **kwargs,
-        )
+    @torch.inference_mode()
+    def get_score_result(self, input_ids, llm_mask, idx_list=None, position_ids=None, **kwargs):
+        return self.score_logits(input_ids, llm_mask, idx_list, position_ids).sigmoid()
 
-        # Squeeze num_logits to 2D: [batch_size, seq_len]
-        num_logits = num_logits.squeeze(-1)
-        
-        scores = []
-        batch_size = input_ids.shape[0]
-        
-        for i in range(batch_size):
-            # Get marked positions for current sample
-            marked_positions = torch.where(idx_list[i] == 1)[0]
-            # Get scores at marked positions
-            marked_score = num_logits[i, marked_positions]
-            sigmoid = nn.Sigmoid()
-            scores.append(sigmoid(marked_score))
-        
-        return torch.tensor(scores, device=input_ids.device)
-    
+    @torch.inference_mode()
     def predict_batch(self, batch, device):
-        """
-        Predict for a single batch
-        
-        Args:
-            batch: Dictionary containing input_ids, attention_mask, num_idxs
-            device: Computing device
-            
-        Returns:
-            Score tensor
-        """
-        input_ids = batch['input_ids'].to(device)
-        attention_mask = batch['attention_mask'].to(device)
-        num_idxs = batch['num_idxs'].to(device)
-        
-        with torch.no_grad():
-            scores = self.get_score_result(
-                input_ids=input_ids,
-                llm_mask=attention_mask,
-                idx_list=num_idxs
-            )
-        
-        return scores
-    
-    def score_samples(self, descriptions: List[str], smiles: List[str]) -> List[float]:
-        """
-        Score a list of description and SMILES pairs
-        
-        Args:
-            descriptions: List of description strings
-            smiles: List of SMILES strings
-            batch_size: Batch size for inference
-            
-        Returns:
-            List of scores
-        """
-        from dataset import ScorerDataset
-        import tempfile
-        import numpy as np
-        
-        # Create temporary dataframe
-        temp_data = pd.DataFrame({
-            'description': descriptions,
-            'smiles': smiles
-        })
-        
-        # Save to temporary file
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.tsv', delete=False) as f:
-            temp_data.to_csv(f.name, sep='\t', index=False)
-            temp_file_path = f.name
-        
-        try:
-            # Create dataset
-            dataset = ScorerDataset(
-                data_path=temp_file_path,
-                tokenizer_path=self.args.tokenizer_path,
-                max_len=self.args.max_len,
-                padding_idx=0,
-                sep="\t"
-            )
-            
-            # Create dataloader
-            dataloader = torch.utils.data.DataLoader(
-                dataset,
-                batch_size=self.args.batch_size,
-                shuffle=False,
-                num_workers=0,
-                collate_fn=dataset.collate_fn
-            )
-            
-            # Perform inference
-            all_scores = []
-            self.eval()
-            
-            with torch.no_grad():
-                for batch in dataloader:
-                    batch_scores = self.predict_batch(batch, self.args.device)
-                    all_scores.extend(batch_scores.cpu().numpy())
-                    
-            return all_scores
-            
-        finally:
-            # Clean up temporary file
-            os.unlink(temp_file_path)
+        return self.get_score_result(batch["input_ids"].to(device), batch["attention_mask"].to(device),
+                                     batch["num_idxs"].to(device))
+
+    @torch.inference_mode()
+    def score_dataset(self, ds, workers=0):
+        device = next(self.parameters()).device
+        dl = loader(ds, self.args.batch_size, workers, pin_memory=device.type == "cuda")
+        result = torch.full((len(ds.df),), float("nan"), dtype=torch.float32)
+        seen = torch.zeros(len(result), dtype=torch.bool)
+        for batch in dl:
+            indices = batch["row_indices"]
+            if (len(indices.unique()) != len(indices) or (indices < 0).any()
+                    or (indices >= len(result)).any() or seen[indices].any()):
+                raise RuntimeError("Duplicate or invalid row indices.")
+            values = [batch[k].to(device, non_blocking=True)
+                      for k in ("input_ids", "attention_mask", "num_idxs")]
+            logits = self.score_logits(*values).cpu()
+            if logits.shape != indices.shape or not torch.isfinite(logits).all():
+                raise RuntimeError("Missing or non-finite scores.")
+            result[indices] = logits
+            seen[indices] = True
+        if set(torch.where(~seen)[0].tolist()) != set(ds.errors):
+            raise RuntimeError("Score coverage does not match the input.")
+        return result
+
+    def score_frame(self, frame, smiles_column="smiles", workers=0):
+        ds = ScorerDataset(None, None, min(self.args.max_len, self.config.max_position_embeddings),
+                           tokenizer=self.tokenizer, frame=frame, smiles_column=smiles_column)
+        return self.score_dataset(ds, workers)
+
+    def score_samples(self, descriptions, smiles):
+        if len(descriptions) != len(smiles):
+            raise ValueError("Different numbers of descriptions and SMILES.")
+        if not len(descriptions):
+            return []
+        df = pd.DataFrame({"description": list(descriptions), "smiles": list(smiles)})
+        return self.score_frame(df).sigmoid().tolist()
+
+
+def options():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model_path", required=True, type=Path, help="File model.safetensors")
+    p.add_argument("--dict_path", type=Path)
+    p.add_argument("--tokenizer_path", type=Path)
+    p.add_argument("--data_path", type=Path, required=True)
+    p.add_argument("--output_path", type=Path, required=True)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--precision", choices=["bf16", "fp32"], default=None)
+    p.add_argument("--batch_size", type=int, default=50)
+    p.add_argument("--max_len", type=int, default=8192)
+    p.add_argument("--num_workers", type=int, default=0)
+    p.add_argument("--save_input_columns", action="store_true")
+    p.add_argument("--smiles_column", choices=["smiles", "smiles_augment"], default="smiles")
+    p.add_argument("--variant", choices=["auto", "released", "historical", "custom"], default="auto")
+    p.add_argument("--expected_sha256", help="Trusted digest, required for an unrecognized checkpoint.")
+    p.add_argument("--on_invalid", choices=["error", "keep"], default="error",
+                   help="Keep invalid input rows with blank scores and reasons, or fail immediately.")
+    p.add_argument("--include_logits", action="store_true")
+    p.add_argument("--overwrite", action="store_true")
+    args = p.parse_args()
+    args.dict_path = args.dict_path or args.model_path.parent
+    args.tokenizer_path = args.tokenizer_path or args.dict_path
+    if args.precision is None:
+        args.precision = "bf16" if args.device.startswith("cuda") else "fp32"
+    if args.precision == "bf16" and (not args.device.startswith("cuda") or not torch.cuda.is_bf16_supported()):
+        p.error("BF16 requires a compatible GPU. Choose --precision fp32 for a CPU check.")
+    if args.output_path.suffix.lower() not in (".csv", ".tsv"):
+        p.error("Output must be CSV or TSV.")
+    if args.output_path.resolve() == args.data_path.resolve():
+        p.error("Input and output must be distinct files.")
+    if args.batch_size <= 0 or args.num_workers < 0 or not 6 <= args.max_len <= 8192:
+        p.error("Invalid batch_size, num_workers or max_len (6 to 8192).")
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        p.error("CUDA is unavailable.")
+    return args
 
 
 def main():
-    parser = argparse.ArgumentParser(description="GEMGen Scorer Inference")
-    parser.add_argument("--dict_path", type=str, required=True, help="Path to model dictionary")
-    parser.add_argument("--model_path", type=str, required=True, help="Path to trained model")
-    parser.add_argument("--data_path", type=str, required=True, help="Path to test data")
-    parser.add_argument("--tokenizer_path", type=str, required=True, help="Path to tokenizer")
-    parser.add_argument("--output_path", type=str, required=True, help="Path to save results")
-    parser.add_argument("--batch_size", type=int, default=8, help="Batch size for inference")
-    parser.add_argument("--max_len", type=int, default=8192, help="Maximum sequence length")
-    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", 
-                        help="Device to run inference on")
-    parser.add_argument("--num_workers", type=int, default=0, help="Number of data loading workers")
-    parser.add_argument("--save_input_columns", action="store_true", help="Whether to save input columns (description and smiles) in the output.")
-    
-    args = parser.parse_args()
-    
-    try:
-        from dataset import get_dataloader
-    except ImportError as e:
-        logger.error(f"Failed to import dataset module: {e}")
-        logger.info("Please ensure dataset.py is in the same directory or in PYTHONPATH")
-        return
-    
-    # Load test data
-    logger.info("Loading test data...")
-    if args.data_path.endswith('.csv'):
-        test_df = pd.read_csv(args.data_path)
-        sep = ','
-    elif args.data_path.endswith('.tsv'):
-        test_df = pd.read_csv(args.data_path, sep='\t')
-        sep = '\t'
-    else:
-        raise ValueError("Unsupported file format. Please provide a CSV or TSV file.")
-    
-    # Create data loader
-    logger.info("Creating data loader...")
-    dataloader = get_dataloader(
-        data_path=args.data_path,
-        tokenizer_path=args.tokenizer_path,
-        batch_size=args.batch_size,
-        shuffle=False,
-        max_len=args.max_len,
-        padding_idx=0,
-        sep=sep,
-        num_workers=args.num_workers
-    )
-    
-    # Initialize model
-    logger.info("Initializing model...")
-    model = GEMGenScorer(args)
-    
-    # Load model weights
-    logger.info(f"Loading model weights from {args.model_path}...")
-    try:
-        if args.model_path.endswith('.safetensors'):
-            from safetensors.torch import load_file
-            state_dict = load_file(args.model_path)
-        else:
-            # Original torch loading method
-            state_dict = torch.load(args.model_path, map_location='cpu')
-            
-        # Check if this is a complete model state dict
-        if 'model_state_dict' in state_dict:
-            # This is a checkpoint containing multiple components
-            model.load_state_dict(state_dict['model_state_dict'])
-        else:
-            # This is direct model weights
-            model.load_state_dict(state_dict)
-            
-        logger.info("Model weights loaded successfully.")
-    except Exception as e:
-        logger.error(f"Failed to load model weights: {e}")
-    
-    model.to(args.device)
-    model.eval()
-    
-    # Perform inference
-    logger.info("Performing inference...")
-    all_scores = []
-    
-    with torch.no_grad():
-        for batch_idx, batch in enumerate(tqdm(dataloader, desc="Processing batches")):
-            # Predict for batch
-            batch_scores = model.predict_batch(batch, args.device)
-            
-            # Save scores
-            all_scores.extend(batch_scores.cpu().numpy())
-    
-    # Ensure number of scores matches number of data rows
-    if len(all_scores) != len(test_df):
-        logger.warning(f"Number of scores ({len(all_scores)}) doesn't match number of rows ({len(test_df)})")
-        # If counts don't match, only keep scores matching data rows count
-        all_scores = all_scores[:len(test_df)]
-    
-    # Add scores to dataframe
-    test_df['score'] = all_scores
-    
-    # If not saving input columns, remove description and smiles columns
+    args = options()
+    output = args.output_path
+    audit = output.with_suffix(output.suffix + ".run.json")
+    if output.is_dir() or audit.is_dir():
+        raise IsADirectoryError("Output and metadata paths must be files.")
+    if not args.overwrite and (output.exists() or audit.exists()):
+        raise FileExistsError(f"Choose a new destination or pass --overwrite: {output}")
+    input_hash = sha256(args.data_path)
+    data = read_table(args.data_path)
+    if args.on_invalid == "keep" and {"score_status", "score_error"}.intersection(data):
+        raise ValueError("Input contains reserved diagnostic columns.")
+    if "score" in data and "input_score" in data:
+        raise ValueError("Choose unique names for historical score columns.")
+    if "score_logit" in data:
+        raise ValueError("Input already has score_logit.")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dataset = ScorerDataset(args.data_path, args.tokenizer_path, args.max_len, frame=data,
+                            smiles_column=args.smiles_column, on_invalid=args.on_invalid)
+    model = GEMGenScorer.from_files(args, {"bf16": torch.bfloat16, "fp32": torch.float32}[args.precision])
+    if max(len(ids) for _, ids in dataset.records) > model.config.max_position_embeddings:
+        raise ValueError("A sequence exceeds the model context.")
+    logits = model.score_dataset(dataset, args.num_workers)
+    if sha256(args.data_path) != input_hash:
+        raise RuntimeError("Input changed during scoring.")
+    result = data.rename(columns={"score": "input_score"})
     if not args.save_input_columns:
-        columns_to_keep = [col for col in test_df.columns if col not in ['description', 'smiles']]
-        test_df = test_df[columns_to_keep]
-    
-    # Save results
-    logger.info(f"Saving results to {args.output_path}")
-    
-    # Ensure output directory exists
-    os.makedirs(os.path.dirname(args.output_path), exist_ok=True)
-    
-    # Save as TSV/CSV file
-    if args.output_path.endswith('.csv'):
-        test_df.to_csv(args.output_path, index=False)
-    elif args.output_path.endswith('.tsv'):
-        test_df.to_csv(args.output_path, sep='\t', index=False)
-    else:
-        raise ValueError("Unsupported file format. Please provide a CSV or TSV file.")
-    
-    # Output statistics
-    logger.info("Inference completed successfully!")
-    logger.info(f"Total samples: {len(test_df)}")
-    logger.info(f"Score statistics:")
-    logger.info(f"  Mean: {test_df['score'].mean():.4f}")
-    logger.info(f"  Std: {test_df['score'].std():.4f}")
-    logger.info(f"  Min: {test_df['score'].min():.4f}")
-    logger.info(f"  Max: {test_df['score'].max():.4f}")
-    logger.info(f"  Median: {test_df['score'].median():.4f}")
+        result = result.drop(columns=["description", "smiles", "smiles_augment"], errors="ignore")
+    if args.include_logits:
+        result["score_logit"] = logits.tolist()
+    result["score"] = logits.sigmoid().tolist()
+    if args.on_invalid == "keep":
+        result["score_status"] = ["invalid" if i in dataset.errors else "ok" for i in range(len(data))]
+        result["score_error"] = [dataset.errors.get(i, "") for i in range(len(data))]
+    info = dict(rows=len(data), scored=len(dataset), invalid=len(dataset.errors), readout="mol_end", answer_tokens_in_input=False,
+                variant=model.variant, file_hashes=model.file_hashes, on_invalid=args.on_invalid,
+                batch_size=args.batch_size, precision=args.precision, max_len=args.max_len,
+                torch=torch.__version__, transformers=transformers.__version__,
+                device=str(args.device), smiles_column=args.smiles_column,
+                model_sha256=model.file_hashes[args.model_path.name], input_sha256=input_hash,
+                implementation_sha256={p:sha256(Path(__file__).with_name(p)) for p in
+                                       ("dataset.py", "nlm_tokenizer.py", "science_tokens.py", "scorer.py", "checkpoint.py")})
+    output.parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        table = Path(tmp) / "scores"
+        summary = Path(tmp) / "summary"
+        result.to_csv(table, sep="\t" if output.suffix.lower()==".tsv" else ",", index=False)
+        info["output_sha256"] = sha256(table)
+        summary.write_text(json.dumps(info, indent=2) + "\n")
+        table.replace(output)
+        summary.replace(audit)
+    print(json.dumps(info), flush=True)
 
 
 if __name__ == "__main__":

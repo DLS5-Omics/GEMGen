@@ -1,1 +1,2 @@
-You need download models files from https://zenodo.org/records/18739231 and place them in the folder.
+Keep local weights in generator/checkpoint1/ and scorer/ or set GENERATOR_DIR and SCORER_DIR.
+See the repository README for the release source, variant checks and checkpoint layout.

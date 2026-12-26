@@ -6,7 +6,10 @@ import numpy as np
 import torch
 from transformers.tokenization_utils_fast import PreTrainedTokenizerFast
 
-from science_tokens import SCIENCE_TAG_TOKENS, SCIENCE_TOKENS
+if __package__:
+    from .science_tokens import SCIENCE_TAG_TOKENS, SCIENCE_TOKENS
+else:
+    from science_tokens import SCIENCE_TAG_TOKENS, SCIENCE_TOKENS
 
 @dataclass
 class TokenizerResult:

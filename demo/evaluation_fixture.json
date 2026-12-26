@@ -1,0 +1,5 @@
+[
+  ["Example zero", ["C", "C", "Error"]],
+  ["Example match", ["CO", "OC"]],
+  ["Example missing", ["N"]]
+]

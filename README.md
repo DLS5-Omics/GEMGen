@@ -8,160 +8,124 @@ Whereas conventional perturbation-response modeling asks *what cellular state wi
 Cellular state transitions are represented as text-based, rank-ordered differential-gene instructions (`<cell type>`, up `<gene list>`, down `<gene list>`), which condition autoregressive molecular generation. The framework consists of the following core components:
 
 - **Generator**: an instruction-tuned LLM that generates molecular candidates (SMILES) autoregressively, conditioned on the desired transcriptomic state transition.
-- **Filter**: filters generated molecules for syntactic validity and drug-like properties (e.g., QED, Lipinski's Rule of Five, synthetic accessibility), producing experimentally tractable candidate lists.
-- **Scorer**: a compound-response scoring model that estimates the likelihood that a candidate molecule reproduces the target transcriptional response, prioritizing candidates for experimental testing.
+- **Filter**: filters generated molecules for syntactic validity and drug-like properties (e.g., QED, Lipinski's Rule of Five, synthetic accessibility), producing a table of valid, distinct structures and optional descriptors.
+- **Scorer**: a compound-response matching model that ranks candidate molecules for a target signature. A score is not a calibrated probability of experimental activity.
 
 The framework is designed for flexible inference and can be easily adapted to different biological contexts and datasets — including chemical perturbation signatures, genetic perturbation (e.g., CRISPRi) signatures, and disease-associated state transitions.
 
 ![GEMGen Figure](GEMGen_Figure1.png)
-## Preprint Now Available on bioRxiv 
-The preprint of our paper is now publicly available on **bioRxiv**.  
+## Preprint
+The preprint of our paper is now publicly available on **bioRxiv**.
 Read it here: [https://www.biorxiv.org/content/10.64898/2026.01.03.697483v2.full.pdf](https://www.biorxiv.org/content/10.64898/2026.01.03.697483v2.full.pdf)
 
+## Setup
 
-## Installation
-
-### 1. Create a Conda Environment
-
-```bash
-conda create -n gemgen python=3.10 -y
-conda activate gemgen
-```
-
-### 2. Install Dependencies
-
-GEMGen depends on `vllm==0.7.3`. We recommend installing all dependencies via `requirements.txt`:
-```bash
-pip install -r requirements.txt
-```
-Alternatively, you may install them manually:
-```bash
-pip install vllm==0.7.3
-pip install transformers==4.57.6
-pip install pandas==2.3.3
-pip install rdkit==2024.3.1
-```
-
-> **Note**
-> This model only supports inference on NVIDIA GPUs. A CUDA-enabled environment with a compatible NVIDIA GPU is required.
-
----
-
-## Model Checkpoints
-
-Pretrained model checkpoints are required for both the generator and the scorer.
-
-1. Download the checkpoint folder from **[10.5281/zenodo.18739230](https://zenodo.org/records/18739231)**.
-2. Place the checkpoint directory at a desired local path.
-3. Update the corresponding checkpoint paths in the demo scripts:
-
-   * `demo/run_generator.sh`
-   * `demo/run_evaluation.sh`
-   * `demo/run_scorer.sh`
-
----
-
-## Data Preparation
-
-GEMGen expects structured input data describing the desired cellular state transition (perturbation signature).
-
-* **Generator inputs**
-
-  * Cell type information
-  * Lists of up-regulated and down-regulated genes
-  * Prompt templates (see `data/generator_prompts.txt` and `data/templates.txt`)
-
-* **Scorer inputs**
-
-  * Generated molecules (e.g., SMILES)
-  * Corresponding phenotypic conditions
-  * Example format is provided in `data/scorer_test_demo.tsv`
-
-Please refer to the files in the `data/` directory for templates and example data formats.
-
----
-
-## Usage
-
-### 1. Clone the Repository
+The reference inference environment uses Linux, Python 3.10, an NVIDIA A100 with 80 GB of memory, PyTorch 2.5.1 and CUDA 12.4. Use a separate environment for these pinned dependencies. Generation needs CUDA. Evaluation and the regression tests can run on the CPU.
 
 ```bash
 git clone https://github.com/DLS5-Omics/GEMGen.git
 cd GEMGen
+conda create -n gemgen python=3.10 -y
+conda activate gemgen
+python -m pip install -r requirements.txt
+python -m pip check
+python -m unittest discover -s tests -v
 ```
 
+Use existing local checkpoints or obtain the published files from [Zenodo](https://zenodo.org/records/18739231). No demo downloads weights. Keep each model with its own config and tokenizer files. The default paths are `models/generator/checkpoint1/` and `models/scorer/`. Override these using `GENERATOR_DIR` and `SCORER_DIR`. Each directory should contain `model.safetensors`, `config.json`, `tokenizer.json`, `tokenizer_config.json`, and `special_tokens_map.json`. Keep any supplied generation configuration and provenance manifest alongside them.
 
-### 2. Run the Generator
+## End-to-end example
 
-The generator produces candidate chemical perturbations (molecules) conditioned on the desired transcriptomic state transition.
+From the repository root, run the following command with a fresh output directory.
 
 ```bash
-bash demo/run_generator.sh
+SAMPLE_COUNT=10 SEED=0 RESULT_DIR=results/example bash demo/run_pipeline.sh
 ```
 
-The generator produces a single JSON file containing a list of results, where each entry corresponds to one input prompt from the multi-line prompts file. Specifically:
-The output is a list of lists.
-Each inner list has two elements:
-1. prompt (str): The original input prompt (exactly as read from the input prompts file).
-2. generated_smiles (List[str]): A list of SMILES strings representing the small molecules generated by the model in response to that prompt. The number of generated SMILES per prompt is determined by the user-specified sampling count parameter.
+The pipeline feeds the generator output into evaluation and scores the exact rows that pass evaluation. It runs one stage per process and stops on the first error. The final check compares row order, scores and file hashes. [Pipeline_demo.ipynb](Pipeline_demo.ipynb) shows the same stages individually.
 
-Example Structure:
-```json
-[
-  [
-  "With the goal of altering gene expression patterns in K562, construct a compound that increases the expression of SAMD4B, MEIOB, ... and decreases the expression of ATPSCKMT, ...,MFHAS1.",
-    [
-      "CC1=CN=C(C(=C1OC)C)CS(=O)C2=NC3=C(N2)C=C(C=C3)OC",
-      "COC1=CC(=CC(=C1OC)OC)C2=C3C(=NC=N2)C=CC=C3N"
-    ]
-  ],
-  [
-  "In a cell population characterized as K562, formulate a compound that will upregulate the expression of PRG2, CEP85L, ..., KIAA0355 and downregulate the expression of USP32, ..., MYD88.",
-    [
-      "CC(=O)Nc1ccc(cc1)S(=O)(=O)N",
-      "C1COCCN1C(=O)C(=O)N"
-    ]
-  ]
-]
-```
+| File in the run directory | Expected content |
+|---|---|
+| `generated.json` | One `[prompt, candidates]` pair per input line. The two example prompts produce 20 total draws with the settings above. |
+| `evaluated.csv` | Valid canonical SMILES, deduplicated within each prompt, plus QED, SAS and Ro5. |
+| `scores.csv` | Same rows, same order, one finite `score` in [0, 1] per row. |
+| `scores.csv.run.json` | Input, output and model checksums, checkpoint identity, readout, row counts, software versions and precision. |
 
-### 3. Run the Evaluation
+For the A100 smoke test, we used `SAMPLE_COUNT=13 SAMPLE_BATCH_SIZE=10 BATCH_SIZE=8 SEED=20261226` with the two supplied prompts, generator checkpoint 1 and the original scorer. That run produced 26 draws and 26 scored rows. This also exercises the final sampling batch of three.
 
-The evaluation step filters out duplicate and invalid molecules generated by the model. Optionally, you can control whether to compute chemical metrics for the generated small molecules and their similarity to real molecules.
+The number of valid unique outputs depends on sampling. The seed is fixed at engine initialization. Repeated requests use a continuing random stream. GPU, driver, runtime and batching changes can affect outputs. Keep the entire run directory and record the Git revision and environment when sharing results. The pipeline refuses to reuse an existing run directory.
+
+### Supply another expression signature
+
+Put one instruction on each nonblank line of a UTF-8 text file. Use a template from [data/templates.txt](data/templates.txt). Substitute a cell type and two comma-separated lists of genes, ordered by the magnitude of upregulation and downregulation respectively. See [data/generator_prompts.txt](data/generator_prompts.txt) for complete examples.
 
 ```bash
-bash demo/run_evaluation.sh
+PROMPTS=my_prompts.txt RESULT_DIR=results/custom bash demo/run_pipeline.sh
 ```
 
-* Input: The JSON file generated by the generator (e.g., results/generated_molecules.json).
-
-* Output: A CSV file where each row corresponds to an input prompt and its associated valid generated molecules, along with evaluation metrics (if calculated).
-
-
-### 4. Run the Scorer
-
-The scorer evaluates the consistency between generated molecules and the target transcriptional response, providing a perturbation-response match score to prioritize candidates for experimental testing.
+To use the stages independently, run `bash demo/run_generator.sh` and `bash demo/run_evaluation.sh`, then run the following command. Without `SCORER_INPUT`, the standalone scorer uses the separate 100-row fixture in `data/scorer_test_demo.tsv`.
 
 ```bash
-bash demo/run_scorer.sh
+SCORER_INPUT=results/test_evaluation_output.csv SCORER_OUTPUT=results/ranked_input.csv bash demo/run_scorer.sh
 ```
 
-Typical outputs include:
+### Evaluate against references
 
-* A list of matching scores between molecules and phenotypic inputs
+Set `GT_CSV` for the pipeline or evaluation script. Use the same description text and untagged SMILES. Multiple references for a description can occupy separate rows or a semicolon-separated field. The evaluator uses Morgan radius 2, 2,048 bits without chirality. A true zero retains its matching reference. A missing or entirely invalid reference set leaves both fields blank. The evaluator reports similarities directly. When reproducing a strict recovery threshold, compare with `> 0.6` and define the denominator before analysis.
 
----
+This small mechanical check uses synthetic inputs and needs no weights.
 
-## Example Workflow
+```bash
+python -m gemgen.evaluation --input_json demo/evaluation_fixture.json --output_csv results/check.csv --evaluate_hit --gt_csv demo/references_fixture.csv
+diff -u demo/evaluation_expected.csv results/check.csv
+```
 
-1. Prepare input data describing the desired cellular state transition (cell type + up-/down-regulated gene lists).
-2. Run the generator to produce candidate molecules.
-3. Filter and post-process​ generated molecules (remove duplicates, invalid structures, etc.).
-4. Feed filtered molecules into the scorer.
-5. Select high-scoring molecules for downstream analysis or validation.
+Expected output includes one 0.0, one 1.0 and one missing comparison. Failed molecule decoding and invalid SMILES are filtered during evaluation. An empty candidate table fails the run.
 
----
+## Scorer behavior and checkpoint changes
+
+The scoring input contains the target description and the supplied molecular string. The model reads the final hidden state at the closing `</mol>` token before an answer would be predicted. It applies the checkpoint's two-layer MLP and a sigmoid. The two masked trailing slots preserve the historical input layout. Label or prior score columns do not participate in tokenization.
+
+**Compatibility change.** Earlier standalone code appended a fixed `Yes` and read its hidden state. Scores can change even when the weights are unchanged. The original release contains a trained classification head. The historical reconstruction stores the fixed initial head used to reproduce a previous evaluation. These are distinct artifacts. The CLI identifies the file by digest and records the variant. The reconstruction is not bundled here. For a versioned comparison use one of the following commands with the appropriate files.
+
+```bash
+SCORER_DIR=models/scorer SCORER_VARIANT=released SCORER_OUTPUT=results/released.tsv bash demo/run_scorer.sh
+SCORER_DIR=models/scorer_historical SCORER_VARIANT=historical SCORER_OUTPUT=results/historical.tsv bash demo/run_scorer.sh
+```
+
+The historical export also requires its matching `provenance.json`. When comparing against stored scores, preserve the input SMILES representation, precision and batch size. Revalidate any selection threshold after changing the head or readout. The script preserves row order and does not sort by score.
+
+For a new compatible export, keep the previous directory intact. Place the new files in their own folder, select `--variant custom` and pass `--expected_sha256` from a trusted export record. The model must use the same GEMGen tokenizer, the closing molecule readout, and a complete compatible Llama backbone and classification head. Include updated provenance when available. Do not copy an old manifest onto changed weights. Prefer safetensors.
+
+```bash
+python -m gemgen.scorer --model_path models/scorer_v2/model.safetensors --variant custom \
+  --expected_sha256 "$SCORER_SHA256" --data_path data/scorer_test_demo.tsv \
+  --output_path results/v2.tsv --save_input_columns
+```
+
+The scorer accepts CSV and TSV. Use `--smiles_column smiles_augment` to select an augmented string explicitly. Invalid input or an overlength sequence stops the run with a one-based record number. Use `--on_invalid keep` to retain individual invalid rows with a blank score, `score_status` and `score_error`. Malformed tables, all-invalid inputs, missing weights, incompatible tensors, checksum failures and non-finite model outputs always fail. Use a fresh output name or explicitly request `--overwrite`.
+
+### Validate a local scorer export
+
+The optional integration test checks actual weights on three input rows, including a repeated sample. It checks that altering label and score columns has no effect. It defaults to CPU FP32 and can take several minutes.
+
+```bash
+GEMGEN_TEST_SCORER=models/scorer python -m unittest discover -s tests -v
+```
+
+To reproduce the fixed evaluation path use a CSV with the original `description` and `smiles_augment` columns and stable row identifiers. Do not use target labels as input text.
+
+```bash
+python -m gemgen.scorer --model_path models/scorer_historical/model.safetensors \
+  --variant historical --smiles_column smiles_augment --include_logits \
+  --batch_size 50 --precision bf16 --device cuda \
+  --data_path pairs.csv --output_path results/replay.csv
+```
+
+## Scope
+
+This repository provides inference, example data and regression tests. Full training, data preprocessing and main-figure generation workflows are outside this inference package.
 
 ## License
 
-This project is released under the terms of the license provided in the `LICENSE` file.
+See [LICENSE](LICENSE).
